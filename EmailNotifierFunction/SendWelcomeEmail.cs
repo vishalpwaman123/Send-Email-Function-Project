@@ -14,7 +14,7 @@ public class SendWelcomeEmail
     }
 
     [Function(nameof(SendWelcomeEmail))]
-    public async Task Run([QueueTrigger("user-registered-queue")] string message)
+    public async Task Run([ServiceBusTrigger("send-registration-mail-queue", Connection = "ServiceBusConnection")] string message)
     {
         var registeredUser = JsonSerializer.Deserialize<UserRegisteredMessage>(message);
         if (registeredUser is null)
