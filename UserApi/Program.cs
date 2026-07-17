@@ -1,6 +1,5 @@
 using System.Text.Json;
-using Azure.Storage.Queues;
-using Azure.Storage.Queues.Models;
+using Azure.Messaging.ServiceBus;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -10,19 +9,14 @@ builder.Services.AddSwaggerGen(options =>
     options.SwaggerDoc("v1", new() { Title = "UserApi", Version = "v1" });
 });
 
-builder.Services.AddSingleton(_ =>
-{
-    var connectionString = builder.Configuration["QueueStorage:ConnectionString"] ?? "UseDevelopmentStorage=true";
-    // Pin the API version to the newest one the local Azurite build supports; the SDK otherwise
-    // negotiates a version Azurite rejects. Base64 matches the Functions queue trigger's default encoding.
-    var options = new QueueClientOptions(QueueClientOptions.ServiceVersion.V2025_11_05)
-    {
-        MessageEncoding = QueueMessageEncoding.Base64
-    };
-    var client = new QueueClient(connectionString, "user-registered-queue", options);
-    client.CreateIfNotExists();
-    return client;
-});
+// Register one client + one sender for the queue (both are thread-safe singletons)
+builder.Services.AddSingleton(_ => new ServiceBusClient(
+    builder.Configuration["ServiceBus:ConnectionString"]
+));
+
+builder.Services.AddSingleton(sp =>
+    sp.GetRequiredService<ServiceBusClient>().CreateSender("send-registration-mail-queue")
+);
 
 var users = new List<User>();
 
@@ -39,33 +33,39 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 
-app.MapPost("/api/users", async (RegisterUserRequest request, QueueClient queueClient) =>
-{
-    var name = request.Name?.Trim();
-    var email = request.Email?.Trim();
+app.MapPost(
+        "/api/users",
+        async (
+            RegisterUserRequest request,
+            ServiceBusSender sender
+        ) =>
+        {
+            var name = request.Name?.Trim();
+            var email = request.Email?.Trim();
 
-    if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(email))
-    {
-        return Results.BadRequest(new { error = "Name and Email are required" });
-    }
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(email))
+            {
+                return Results.BadRequest(new { error = "Name and Email are required" });
+            }
 
-    if (!email.Contains('@'))
-    {
-        return Results.BadRequest(new { error = "Invalid email format" });
-    }
+            if (!email.Contains('@'))
+            {
+                return Results.BadRequest(new { error = "Invalid email format" });
+            }
 
-    var user = new User(Guid.NewGuid(), name, email, DateTimeOffset.UtcNow);
-    users.Add(user);
+            var user = new User(Guid.NewGuid(), name, email, DateTimeOffset.UtcNow);
+            users.Add(user);
 
-    var message = new UserRegisteredMessage(user.Id, user.Name, user.Email);
-    var messageJson = JsonSerializer.Serialize(message);
-    await queueClient.SendMessageAsync(messageJson);
+            var message = new UserRegisteredMessage(user.Id, user.Name, user.Email);
+            var messageJson = JsonSerializer.Serialize(message);
+            await sender.SendMessageAsync(new ServiceBusMessage(messageJson));
 
-    return Results.Created($"/api/users/{user.Id}", user);
-})
-.WithName("RegisterUser")
-.Produces<User>(StatusCodes.Status201Created)
-.Produces(StatusCodes.Status400BadRequest);
+            return Results.Created($"/api/users/{user.Id}", user);
+        }
+    )
+    .WithName("RegisterUser")
+    .Produces<User>(StatusCodes.Status201Created)
+    .Produces(StatusCodes.Status400BadRequest);
 
 app.Run();
 
